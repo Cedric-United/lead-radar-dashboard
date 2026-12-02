@@ -1024,19 +1024,21 @@ function esc(s) {
 function buildTabs() {
   const tabs = [...BUSINESS_UNITS, "Archief", "Irrelevant"];
   if (isManager) tabs.push("Statistieken");
+  // Teller op een BU-tab = NIEUWE vacatures uit de laatste scan die nog niet
+  // gecontacteerd zijn — niet de volledige achterstand (die stond als
+  // onoverzichtelijk groot getal bovenaan; Cédric, dec 2026). De scan zet alle
+  // vacatures van één run binnen enkele uren in de database; 12 uur marge.
+  const newest = Object.values(vacMeta).flat()
+    .reduce((m, v) => (v.created_at > m ? v.created_at : m), "");
+  const scanCut = newest ? Date.parse(newest) - 12 * 3600 * 1000 : Infinity;
   $("tabs").innerHTML = tabs.map(t => {
-    const todo = (t === "Statistieken" || t === "Irrelevant") ? 0
-      : (t === "Archief" && !archiveLoaded && !DEMO) ? 0   // pas geteld na laden
-      // BU-tab: open vacatures die nog niet gecontacteerd zijn
-      : (BUSINESS_UNITS.includes(t) && (vacLoaded || DEMO))
-        ? vacancyRowsFor(t, false).filter(r => r.v && !r.done).length
-      : leads.filter(l =>
-      !l.irrelevant &&
-      (t === "Archief" ? isArchived(l) : l.business_unit === t && !isArchived(l))
-      && !l.contacted).length;
+    const fresh = (BUSINESS_UNITS.includes(t) && (vacLoaded || DEMO))
+      ? vacancyRowsFor(t, false).filter(r => r.v && !r.done
+                                         && Date.parse(r.v.created_at) >= scanCut).length
+      : 0;
     return `<button class="${t === activeTab ? "active" : ""}" data-tab="${esc(t)}"
-      title="${todo ? todo + (BUSINESS_UNITS.includes(t) ? " vacatures" : " leads") + " nog te contacteren" : ""}">
-      ${esc(t)}${todo ? `<span class="cnt">${todo}</span>` : ""}</button>`;
+      title="${fresh ? fresh + " nieuwe vacatures uit de laatste scan, nog niet gecontacteerd" : ""}">
+      ${esc(t)}${fresh ? `<span class="cnt">${fresh} nieuw</span>` : ""}</button>`;
   }).join("");
   $("tabs").querySelectorAll("button").forEach(b =>
     b.addEventListener("click", () => {
@@ -1206,6 +1208,12 @@ function visibleLeads() {
 // met alle open vacatures van dat bedrijf over alle BU's heen. (dec 2026)
 const isBuTab     = () => BUSINESS_UNITS.includes(activeTab);
 const isRecentVac = v => v && v.created_at && (Date.now() - Date.parse(v.created_at)) < 7 * 864e5;
+// Verlopen = offline gemeld door check_online.py, of — voor bronnen die niet
+// betrouwbaar te controleren zijn (StepStone, Nationale Vacaturebank) — ouder
+// dan 45 dagen (zelfde regel als check_online.py, OTHER_SOURCE_MAX_DAYS)
+const OTHER_SOURCE_MAX_DAYS = 45;
+const isGone = v => !!v && (!!v.offline_at || (!/vdab\.be\/vindeenjob\/vacatures\//.test(v.url || "")
+  && v.created_at && (Date.now() - Date.parse(v.created_at)) > OTHER_SOURCE_MAX_DAYS * 864e5));
 
 function lastContactOf(l) {
   if (l.contacted && l.contacted_at) return { by: l.contacted_by, at: l.contacted_at, outcome: l.outcome };
@@ -1224,7 +1232,7 @@ function vacancyRowsFor(bu, includeOffline) {
   for (const l of buLeads(bu)) {
     const list  = vacMeta[l.id] || [];
     const split = contactSplit(l, list);
-    const show  = includeOffline ? list : list.filter(v => !v.offline_at);
+    const show  = includeOffline ? list : list.filter(v => !isGone(v));
     for (const v of show) rows.push({ l, v, done: split ? split.isDiscussed(v) : false });
     // Geen open vacature meer, maar wel opgevolgd/toegewezen: niet laten verdwijnen
     if (!show.length && (l.contacted || l.assigned_to_email || l.prev_contacted_at))
@@ -1258,7 +1266,7 @@ function countOpenPerCompany() {
   const c = {};
   for (const l of leads) {
     if (l.irrelevant) continue;
-    const n = (vacMeta[l.id] || []).filter(v => !v.offline_at).length;
+    const n = (vacMeta[l.id] || []).filter(v => !isGone(v)).length;
     if (n) c[normCompany(l.company)] = (c[normCompany(l.company)] || 0) + n;
   }
   _openPerCompany = c;
@@ -1267,7 +1275,7 @@ function countOpenPerCompany() {
 function vacRowHtml(r) {
   const { l, v, done } = r;
   const co     = normCompany(l.company);
-  const others = (_openPerCompany[co] || 0) - (v && !v.offline_at ? 1 : 0);
+  const others = (_openPerCompany[co] || 0) - (v && !isGone(v) ? 1 : 0);
   const last   = lastContactOf(l);
   const status = done && last
     ? `<span class="vst ok">&#10003; Gecontacteerd${last.by ? ` door ${esc(last.by)}` : ""} op ${fmtDay(last.at)}${
@@ -1284,7 +1292,7 @@ function vacRowHtml(r) {
       <a href="#" class="co-link" data-company="${esc(co)}" title="Alle vacatures van dit bedrijf">${esc(l.company)}</a>
       ${esc(v?.location || l.location || "")}${l.region ? " &mdash; " + esc(l.region) : ""}
       ${v?.source ? " &middot; " + esc(v.source) : ""}${v?.created_at ? " &middot; binnengekomen " + fmtDay(v.created_at) : ""}
-      ${v?.offline_at ? " &middot; <strong>niet meer online</strong>" : ""}
+      ${isGone(v) ? " &middot; <strong>niet meer online</strong>" : ""}
     </div>
     <div class="vbadges">
       ${status}
@@ -1316,7 +1324,7 @@ function companyHtml(co) {
     (a.irrelevant - b.irrelevant) || (isArchived(a) - isArchived(b)) ||
     a.business_unit.localeCompare(b.business_unit));
   if (!ls.length) return `<p>Geen leads meer voor dit bedrijf.</p>`;
-  const open = ls.reduce((n, l) => n + (vacMeta[l.id] || []).filter(v => !v.offline_at).length, 0);
+  const open = ls.reduce((n, l) => n + (vacMeta[l.id] || []).filter(v => !isGone(v)).length, 0);
   const bus  = new Set(ls.map(l => l.business_unit)).size;
   return `<h2 class="cp-title">${esc(ls[0].company)}</h2>
     <p class="cp-sub">${open} open vacature${open === 1 ? "" : "s"} in ${bus} business unit${bus === 1 ? "" : "s"}.
@@ -1421,7 +1429,7 @@ function cardHtml(l) {
         ${l.phone   ? `<span>&#9742; <a href="tel:${esc(l.phone.replace(/\s/g, ""))}">${esc(l.phone)}</a></span>` : `<span class="none">geen telefoon gevonden</span>`}
         ${l.website ? `<span>&#127760; <a href="${esc(l.website)}" target="_blank" rel="noopener">${esc(l.website.replace(/^https?:\/\//, ""))}</a></span>` : ""}
       </div>
-      <button class="vac-toggle" data-act="vacs">${isOpen ? "&#9662;" : "&#9656;"} Vacatures bekijken (${(vacsOf(l) || []).filter(v => !v.offline_at).length || l.vacancy_count} open${split && split.openCount ? ` &middot; ${split.openCount} nog niet besproken` : ""})</button>
+      <button class="vac-toggle" data-act="vacs">${isOpen ? "&#9662;" : "&#9656;"} Vacatures bekijken (${(vacsOf(l) || []).filter(v => !isGone(v)).length || l.vacancy_count} open${split && split.openCount ? ` &middot; ${split.openCount} nog niet besproken` : ""})</button>
       ${isOpen ? vacListHtml(vacs, l) : ""}
     </div>
     <div class="side">
@@ -1478,8 +1486,8 @@ function vacListHtml(vacs, l) {
   const split  = contactSplit(l, vacs);   // op ALLE vacatures, ook verlopen
   const recent = v => v.created_at && (Date.now() - Date.parse(v.created_at)) < 7 * 864e5;
   // Verlopen vacatures (check_online.py) niet tonen, enkel tellen
-  const gone   = vacs.filter(v => v.offline_at).length;
-  vacs = vacs.filter(v => !v.offline_at);
+  const gone   = vacs.filter(isGone).length;
+  vacs = vacs.filter(v => !isGone(v));
   if (!vacs.length) return `<div class="vacs"><div class="vac"><span class="m">Geen open vacatures meer${gone ? ` (${gone} niet meer online)` : ""}.</span></div></div>`;
   // Onbesproken vacatures bovenaan, daarbinnen de nieuwste eerst
   const sorted = [...vacs].sort((a, b) =>
