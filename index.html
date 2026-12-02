@@ -938,6 +938,10 @@ function subscribeRealtime() {
         const i = leads.findIndex(l => l.id === payload.new.id);
         if (i >= 0) leads[i] = payload.new; else leads.push(payload.new);
         render();
+      } else if (payload.eventType === "DELETE" && payload.old?.id) {
+        // Verlopen lead opgekuist (check_online.py)
+        leads = leads.filter(l => l.id !== payload.old.id);
+        render();
       }
     })
     .subscribe();
