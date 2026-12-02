@@ -436,6 +436,9 @@ let searchTerm  = "";
 let isRegister  = false;
 let isManager   = false;
 let statsPeriod = "week";   // week | maand | alles
+const SHOW_STEP = 150;      // kaarten per "Toon meer"-stap
+let showLimit   = SHOW_STEP;
+let _listKey    = "";
 let blockedList = [];       // [{raw, norm}] — geweerde bedrijven (weerlijst)
 let blockedTableOk = true;  // false zolang de v4-migratie nog niet draaide
 let assignmentsMap = {};    // "BU||regio" -> {manager_name, manager_email}
@@ -779,18 +782,81 @@ function fillMembersDatalist() {
 }
 
 /* ── Data ── */
+// Supabase geeft max 1000 rijen per verzoek, ongeacht .limit(). Met één
+// verzoek zag het dashboard enkel de 1000 hoogst scorende leads (score ≥14
+// op 20): alles daaronder — ook gecontacteerde leads — ontbrak in de lijsten
+// én de statistieken (ontdekt dec 2026). Daarom in pakketten ophalen.
+const LEAD_PAGE = 1000;
+let archiveLoaded = false, archiveLoading = false;
+let _lastFullLoad = 0;
+
+function activeCutoff() {
+  // 2 dagen marge: isArchived() rekent op kalenderdagen
+  return new Date(Date.now() - (ARCHIVE_DAYS + 2) * 864e5).toISOString().slice(0, 10);
+}
+// Standaard geladen: alles wat in een BU-tab, Irrelevant, "Mijn leads" of de
+// statistieken kan opduiken. Het archief (oud én nooit opgevolgd) pas bij
+// het openen van die tab — dat scheelt het grootste deel van het dataverkeer.
+const ACTIVE_SET  = q => q.or(`last_seen.gte.${activeCutoff()},contacted.eq.true,` +
+  `irrelevant.eq.true,prev_contacted_at.not.is.null,assigned_to_email.not.is.null`);
+const ARCHIVE_SET = q => q.lt("last_seen", activeCutoff()).eq("contacted", false)
+  .eq("irrelevant", false).is("prev_contacted_at", null).is("assigned_to_email", null);
+
+async function fetchAllLeads(filter) {
+  const head = await filter(db.from("leads").select("id", { count: "exact", head: true }));
+  if (head.error) throw head.error;
+  const pages = Math.ceil((head.count || 0) / LEAD_PAGE);
+  const results = await Promise.all(Array.from({ length: pages }, (_, i) =>
+    filter(db.from("leads").select("*")).order("id")
+      .range(i * LEAD_PAGE, (i + 1) * LEAD_PAGE - 1)));
+  const byId = new Map();
+  for (const r of results) {
+    if (r.error) throw r.error;
+    for (const l of r.data) byId.set(l.id, l);
+  }
+  return byId;
+}
+
 async function loadLeads() {
-  const { data, error } = await db
-    .from("leads").select("*")
-    .order("score", { ascending: false })
-    .order("last_seen", { ascending: false })
-    .limit(5000);
-  if (error) { $("list").innerHTML = `<div class="empty">Fout bij laden: ${error.message}</div>`; return; }
-  leads = data || [];
+  let byId;
+  try { byId = await fetchAllLeads(ACTIVE_SET); }
+  catch (error) { $("list").innerHTML = `<div class="empty">Fout bij laden: ${esc(error.message)}</div>`; return; }
+  // Al geladen archief behouden (wordt niet elke keer opnieuw opgehaald)
+  if (archiveLoaded) for (const l of leads) if (!byId.has(l.id) && isArchived(l)) byId.set(l.id, l);
+  leads = [...byId.values()];
+  _lastFullLoad = Date.now();
   const newest = leads.reduce((m, l) => l.last_seen > m ? l.last_seen : m, "");
   $("last-update").textContent = newest ? `Laatste update: ${fmtDateTime(newest)}` : "";
   render();
   loadTopTitles();
+}
+
+let _archivePromise = null;
+function loadArchive() {
+  if (archiveLoaded || DEMO || !currentUser) return Promise.resolve();
+  // Loopt het laden al (bv. tab open + export), dan op hetzelfde wachten
+  return _archivePromise ??= (async () => {
+    archiveLoading = true;
+    render();
+    try {
+      const byId = await fetchAllLeads(ARCHIVE_SET);
+      const have = new Set(leads.map(l => l.id));
+      leads = leads.concat([...byId.values()].filter(l => !have.has(l.id)));
+      archiveLoaded = true;
+    } catch (e) {
+      alert("Archief laden mislukt: " + e.message);
+    }
+    archiveLoading = false;
+    _archivePromise = null;
+    render();
+  })();
+}
+
+// Volledig herladen hoogstens om de 5 minuten; wijzigingen van collega's
+// komen intussen binnen via realtime (subscribeRealtime)
+function refreshIfStale() {
+  if (DEMO || !currentUser) return;
+  if (Date.now() - _lastFullLoad > 5 * 60 * 1000) loadLeads();
 }
 
 async function loadTopTitles() {
@@ -915,7 +981,9 @@ function buildTabs() {
   const tabs = [...BUSINESS_UNITS, "Archief", "Irrelevant"];
   if (isManager) tabs.push("Statistieken");
   $("tabs").innerHTML = tabs.map(t => {
-    const todo = (t === "Statistieken" || t === "Irrelevant") ? 0 : leads.filter(l =>
+    const todo = (t === "Statistieken" || t === "Irrelevant") ? 0
+      : (t === "Archief" && !archiveLoaded && !DEMO) ? 0   // pas geteld na laden
+      : leads.filter(l =>
       !l.irrelevant &&
       (t === "Archief" ? isArchived(l) : l.business_unit === t && !isArchived(l))
       && !l.contacted).length;
@@ -926,9 +994,9 @@ function buildTabs() {
   $("tabs").querySelectorAll("button").forEach(b =>
     b.addEventListener("click", () => {
       activeTab = b.dataset.tab;
-      // Bij elk tabblad de leads opnieuw ophalen → altijd de laatste
-      // aanpassingen van collega's zichtbaar (ook zonder realtime).
-      if (!DEMO && currentUser) { loadLeads(); } else { render(); }
+      if (activeTab === "Archief") loadArchive();
+      render();
+      refreshIfStale();
     }));
 }
 
@@ -997,16 +1065,12 @@ $("search").addEventListener("input", (e) => {
   render();
 });
 
-// Bij terugkeer naar het venster de leads verversen (hoogstens 1×/10s)
-let _lastRefresh = 0;
+// Bij terugkeer naar het venster de leads verversen (hoogstens 1×/5 min;
+// tussendoor houdt realtime de lijst bij)
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") return;
   checkForUpdate();
-  if (DEMO || !currentUser) return;
-  const now = Date.now();
-  if (now - _lastRefresh < 10000) return;
-  _lastRefresh = now;
-  loadLeads();
+  refreshIfStale();
 });
 
 // ── Nieuwe-versie-detectie ──────────────────────────────
@@ -1094,7 +1158,15 @@ function render() {
   const isStats = activeTab === "Statistieken";
   document.querySelector(".toolbar").style.display = isStats ? "none" : "flex";
   if (isStats) { renderStats(); return; }
+  if (activeTab === "Archief" && archiveLoading && !archiveLoaded) {
+    $("list").innerHTML = `<div class="empty"><h3>Archief laden…</h3></div>`;
+    return;
+  }
   const rows = visibleLeads();
+  // Nieuwe lijst (andere tab, filter, zoekterm of sortering) → weer van boven
+  const key = [activeTab, activeFilter, regionFilter, mineOnly, hhOnly,
+               newVacOnly, searchTerm, sortMode].join("|");
+  if (key !== _listKey) { showLimit = SHOW_STEP; _listKey = key; }
   if (!rows.length) {
     $("list").innerHTML = `<div class="empty"><h3>Geen leads.</h3>
       <p>${activeTab === "Archief" ? "Het archief is leeg." :
@@ -1102,8 +1174,15 @@ function render() {
            "Geen leads die aan de filters voldoen — kom morgen terug na de volgende scan."}</p></div>`;
     return;
   }
-  $("list").innerHTML = rows.map(cardHtml).join("");
+  // Per BU staan er honderden open leads: in stappen tonen houdt het
+  // dashboard vlot (elke klik hertekent de lijst)
+  const rest = rows.length - showLimit;
+  $("list").innerHTML = rows.slice(0, showLimit).map(cardHtml).join("") +
+    (rest > 0 ? `<button class="chip" id="show-more" style="display:block;margin:18px auto">
+      Toon meer (${Math.min(rest, SHOW_STEP)} van nog ${rest})</button>` : "");
   bindCardEvents();
+  const more = $("show-more");
+  if (more) more.addEventListener("click", () => { showLimit += SHOW_STEP; render(); });
 }
 
 function cardHtml(l) {
@@ -1532,24 +1611,41 @@ function inPeriod(dateStr) {
   return new Date(dateStr).getTime() >= Date.now() - days * 86400000;
 }
 
+// Contactmomenten uit de actuele leads: het huidige contact, plus het vorige
+// contact van een lead die door een nieuwe vacature automatisch heropend werd
+// (prev_*). Zonder dat laatste verdween het werk van een LM uit de cijfers
+// telkens het systeem een lead heropende. Uitvinken = nog steeds uit de cijfers.
+function contactEvents() {
+  const ev = [];
+  for (const l of leads) {
+    if (l.contacted && l.contacted_by)
+      ev.push({ lead: l, by: l.contacted_by, at: l.contacted_at, outcome: l.outcome });
+    if (l.prev_contacted_by && l.prev_contacted_at &&
+        !(l.contacted && l.contacted_at === l.prev_contacted_at))
+      ev.push({ lead: l, by: l.prev_contacted_by, at: l.prev_contacted_at,
+                outcome: l.prev_outcome, heropend: true });
+  }
+  return ev;
+}
+
 function statsData() {
-  const contacted = leads.filter(l => l.contacted && l.contacted_by && inPeriod(l.contacted_at));
-  const allTime   = leads.filter(l => l.contacted && l.contacted_by);
+  const allTime   = contactEvents();
+  const contacted = allTime.filter(e => inPeriod(e.at));
 
   // Per persoon: huidige stand van zaken
   const users = {};
-  for (const l of allTime) {
-    const u = users[l.contacted_by] ??= {
-      name: l.contacted_by, verwerkt: 0,
+  for (const e of allTime) {
+    const u = users[e.by] ??= {
+      name: e.by, verwerkt: 0,
       lead_aangemaakt: 0, meeting_gepland: 0, geen_interesse: 0,
-      laatst: l.contacted_at,
+      laatst: e.at,
     };
-    if (l.contacted_at > u.laatst) u.laatst = l.contacted_at;
+    if (e.at > u.laatst) u.laatst = e.at;
   }
-  for (const l of contacted) {
-    const u = users[l.contacted_by];
+  for (const e of contacted) {
+    const u = users[e.by];
     u.verwerkt++;
-    if (l.outcome && u[l.outcome] !== undefined) u[l.outcome]++;
+    if (e.outcome && u[e.outcome] !== undefined) u[e.outcome]++;
   }
   // Openstaande toegewezen leads per persoon (nog te contacteren)
   for (const l of leads.filter(x => x.assigned_to_name &&
@@ -1567,7 +1663,7 @@ function statsData() {
     list,
     allTime,
     totV: contacted.length,
-    totP: contacted.filter(l => OUTCOMES[l.outcome]?.positive).length,
+    totP: contacted.filter(e => OUTCOMES[e.outcome]?.positive).length,
   };
 }
 
@@ -1595,15 +1691,16 @@ function statsHtml() {
 
   // Recent gecontacteerde leads (actuele stand — geen historiek)
   const recent = [...allTime]
-    .sort((a, b) => (b.contacted_at || "").localeCompare(a.contacted_at || ""))
+    .sort((a, b) => (b.at || "").localeCompare(a.at || ""))
     .slice(0, 15)
-    .map(l => {
-      const o = OUTCOMES[l.outcome];
+    .map(e => {
+      const o = OUTCOMES[e.outcome];
       return `<div class="feed-item">
-        <strong>${esc(l.company)}</strong> — ${esc(l.contacted_by)}
+        <strong>${esc(e.lead.company)}</strong> — ${esc(e.by)}
         ${o ? `&rarr; ${o.label}` : ""}
-        <span class="when">(${esc(l.business_unit)}) —
-          ${new Date(l.contacted_at).toLocaleDateString("nl-BE",
+        <span class="when">(${esc(e.lead.business_unit)}${e.heropend
+          ? " · intussen heropend door nieuwe vacature" : ""}) —
+          ${new Date(e.at).toLocaleDateString("nl-BE",
             { day: "numeric", month: "short" })}</span>
       </div>`;
     }).join("");
@@ -1633,8 +1730,9 @@ function statsHtml() {
       <p style="font-size:13px;margin-top:14px">
         <strong>Totaal deze periode:</strong> ${totV} leads gecontacteerd, waarvan
         ${totP} positief (lead aangemaakt of meeting ingepland).
-        Elke lead telt één keer, bij wie er nu als contactpersoon op staat —
-        uitgevinkte leads tellen niet mee. Grijze rijen = 14+ dagen geen contact.
+        Elk contactmoment telt bij wie het contact nam, ook als de lead daarna
+        door een nieuwe vacature automatisch heropend werd. Uitgevinkte leads
+        tellen niet mee. Grijze rijen = 14+ dagen geen contact.
       </p>
     </div>
     <div class="stats-section">
@@ -1883,6 +1981,7 @@ async function removeHhFirm(company) {
 
 /* ── Excel-export ── */
 $("export-btn").addEventListener("click", async () => {
+  await loadArchive();   // het Archief-blad heeft de volledige set nodig
   const wb = XLSX.utils.book_new();
   for (const bu of [...BUSINESS_UNITS, "Archief"]) {
     const rows = (bu === "Archief" ? leads.filter(l => isArchived(l) && !l.irrelevant)
