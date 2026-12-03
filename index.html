@@ -164,6 +164,14 @@
   .vrow .vtitle a { color: inherit; }
   .vrow .vmeta { font-size: 13px; color: #707783; margin: 3px 0 6px; }
   .vrow .vbadges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .vbtn { font-family: inherit; font-size: 11px; font-weight: 600; padding: 3px 9px;
+          border: 1px solid var(--border); background: var(--white); color: #707783; cursor: pointer;
+          margin-left: 8px; }
+  .vbtn:hover { border-color: #a33; color: #a33; }
+  .virr { display: inline-flex; flex-wrap: wrap; gap: 6px; margin-left: 8px; }
+  .virr button { font-family: inherit; font-size: 11px; padding: 4px 9px; cursor: pointer;
+                 border: 1px solid #a33; background: var(--white); color: #a33; }
+  .virr button.cancel { border-color: var(--border); color: #707783; }
   .co-link { font-weight: 700; color: var(--charcoal); text-decoration: underline;
              text-underline-offset: 2px; cursor: pointer; }
   a.badge.co-link { text-decoration: none; text-transform: none; letter-spacing: 0; }
@@ -482,6 +490,15 @@ let requestsOk     = true;  // false zolang de v8-migratie nog niet draaide
 let membersList    = [];    // goedgekeurde collega's [{email,name}] voor toewijzing
 let buRulesList    = null;  // geleerde BU-regels (Statistieken, managers)
 let buRulesOk      = true;  // false zolang de v11-migratie nog niet draaide
+let exclList       = null;  // geleerde uitsluitingen (title_exclusions, v18)
+let exclOk         = true;  // false zolang de v18-migratie nog niet draaide
+let pendingVacIrr  = null;  // vacature-id waarvoor de reden gekozen wordt
+const VAC_REASONS = {
+  functie_past_niet: "Functie past niet bij onze diensten",
+  te_junior:         "Te junior / studentenjob",
+  uitvoerend:        "Uitvoerende of arbeidersfunctie",
+  andere:            "Andere",
+};
 let hhFirmsList    = null;  // headhunterkantoren (Statistieken, managers)
 let hhFirmsOk      = true;  // false zolang de v12-migratie nog niet draaide
 const REGION_LIST = ["Antwerpen / Limburg", "Oost & West-Vlaanderen", "Brussel / Vlaams-Brabant", "Zuid-Nederland"];
@@ -556,6 +573,7 @@ if (DEMO) {
     leads.forEach(l => {
       const byAge = [...l._vacs].sort((a, b) => a.created_at.localeCompare(b.created_at));
       vacCache[l.id]    = l._vacs;
+      byAge.forEach((v, i) => { v.id ||= l.id + "-v" + i; });
       vacMeta[l.id]     = byAge;   // volledige vacaturevelden (demo heeft geen offline_at)
       topTitles[l.id]   = byAge.at(-1)?.title || "";
       latestVacAt[l.id] = byAge.at(-1)?.created_at || null;
@@ -639,6 +657,7 @@ async function gateAccess() {
   $("app-view").style.display     = "block";
   $("user-name").textContent = currentUser.user_metadata?.full_name || currentUser.email;
   loadBlocked().then(render);
+  loadExclusions().then(render);
   loadAssignments().then(render);
   loadMembers().then(render);
   loadLeads();
@@ -760,6 +779,17 @@ async function loadBuRules() {
   if (error) { buRulesOk = false; buRulesList = []; return; }
   buRulesOk = true;
   buRulesList = data || [];
+}
+
+async function loadExclusions() {
+  if (DEMO) { exclList = exclList || []; buildExclRe(); return; }
+  const { data, error } = await db.from("title_exclusions")
+    .select("id,keyword,business_unit,status,reason,created_by,created_at,source_company,source_title,hits")
+    .order("created_at", { ascending: false });
+  if (error) { exclOk = false; exclList = []; buildExclRe(); return; }
+  exclOk = true;
+  exclList = data || [];
+  buildExclRe();
 }
 
 async function loadHhFirms() {
@@ -898,7 +928,8 @@ async function loadTopTitles() {
   // max 1000 rijen per request.
   // Sinds dec 2026 ook de velden voor de vacaturelijst (één rij per vacature)
   // en offline_at (check_online.py): verlopen vacatures worden niet getoond.
-  let cols = "id,lead_id,title,created_at,url,source,location,posted,offline_at";
+  let cols = "id,lead_id,title,created_at,url,source,location,posted,offline_at," +
+             "irrelevant,irrelevant_reason,irrelevant_by,irrelevant_at";
   let head = await db.from("vacancies").select("id", { count: "exact", head: true });
   if (head.error) return;
   const pages = Math.ceil((head.count || 0) / 1000);
@@ -906,6 +937,10 @@ async function loadTopTitles() {
     db.from("vacancies").select(cols).order("created_at").order("id")
       .range(i * 1000, i * 1000 + 999)));
   let results = await fetchPages();
+  if (results.some(r => r.error && /irrelevant/.test(r.error.message))) {
+    cols = cols.replace(/,irrelevant.*$/, "");         // migratie v18 nog niet toegepast
+    results = await fetchPages();
+  }
   if (results.some(r => r.error && /offline_at/.test(r.error.message))) {
     cols = cols.replace(",offline_at", "");          // migratie v16 nog niet toegepast
     results = await fetchPages();
@@ -1215,6 +1250,134 @@ const OTHER_SOURCE_MAX_DAYS = 45;
 const isGone = v => !!v && (!!v.offline_at || (!/vdab\.be\/vindeenjob\/vacatures\//.test(v.url || "")
   && v.created_at && (Date.now() - Date.parse(v.created_at)) > OTHER_SOURCE_MAX_DAYS * 864e5));
 
+// ── Relevantie per vacature (v18) ──
+// Kernwoord-syntax zoals in de scraper: woord moet met het trefwoord BEGINNEN;
+// eindigt het op "$", dan moet het een los woord zijn.
+function kwRe(kw) {
+  const whole = kw.endsWith("$");
+  const k = (whole ? kw.slice(0, -1) : kw).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp("(?<![\\p{L}\\p{N}_])" + k + (whole ? "(?![\\p{L}\\p{N}_])" : ""), "iu");
+}
+let _exclRe = {};   // BU → [{ re, kw }] (enkel actieve uitsluitingen)
+function buildExclRe() {
+  _exclRe = {};
+  for (const r of exclList || []) {
+    if (r.status !== "active") continue;
+    try { (_exclRe[r.business_unit] ||= []).push({ re: kwRe(r.keyword), kw: r.keyword }); } catch (e) {}
+  }
+}
+// Waarom is deze vacature "beoordeeld als niet relevant"? null = relevant.
+//  · zelf gemarkeerd, · dezelfde functie bij dit bedrijf gemarkeerd (andere
+//  jobsite), · of uitgesloten door een actieve regel in deze BU
+function vacJudged(v, l) {
+  if (!v || !l) return null;
+  if (v.irrelevant) return { reason: v.irrelevant_reason, by: v.irrelevant_by, own: true };
+  const nt = normTitle(v.title);
+  const twin = (vacMeta[l.id] || []).find(x => x.irrelevant && normTitle(x.title) === nt);
+  if (twin) return { reason: twin.irrelevant_reason, by: twin.irrelevant_by, twin: true };
+  const ex = (_exclRe[l.business_unit] || []).find(e => e.re.test(v.title || ""));
+  if (ex) return { rule: ex.kw };
+  return null;
+}
+const isHiddenVac = (v, l) => isGone(v) || !!vacJudged(v, l);
+
+function judgedLabel(j) {
+  if (j.rule) return `Uitgesloten via regel "${esc(j.rule)}"`;
+  return `Niet relevant: ${esc(VAC_REASONS[j.reason] || "andere")}${j.by ? ` (${esc(j.by)})` : ""}` +
+         (j.twin ? " — zelfde functie elders gemarkeerd" : "");
+}
+
+function vacIrrControls(v, l) {
+  if (!v || !v.id) return "";
+  if (pendingVacIrr === v.id) {
+    return `<span class="virr">${Object.entries(VAC_REASONS).map(([k, lbl]) =>
+      `<button data-vac-reason="${k}" data-vac="${esc(v.id)}" data-lead="${esc(l.id)}">${lbl}</button>`).join("")}
+      <button class="cancel" data-vac-cancel="1">Annuleer</button></span>`;
+  }
+  return `<button class="vbtn" data-vac-irr="${esc(v.id)}" title="Deze vacature als niet relevant markeren">Niet relevant</button>`;
+}
+
+const STOP_WORDS = new Set(["medewerker", "medewerkster", "junior", "senior", "medior", "deeltijds",
+  "voltijds", "regio", "voor", "met", "van", "de", "het", "een", "en", "in", "op", "bij", "the", "and",
+  "of", "m", "v", "x", "h", "f", "job", "jobs", "vacature", "nieuw"]);
+function suggestKeyword(title) {
+  const words = normTitle(title).split(" ").filter(w => w.length >= 4 && !STOP_WORDS.has(w));
+  return words[0] || "";
+}
+
+function setVacLocal(leadId, vacId, fields) {
+  for (const list of [vacMeta[leadId], vacCache[leadId]]) {
+    const v = (list || []).find(x => x.id === vacId);
+    if (v) Object.assign(v, fields);
+  }
+}
+
+async function markVacIrrelevant(vacId, leadId, reason) {
+  const name = currentUser?.user_metadata?.full_name || currentUser?.email || "";
+  const l = leads.find(x => x.id === leadId);
+  const v = (vacMeta[leadId] || vacCache[leadId] || []).find(x => x.id === vacId);
+  const fields = { irrelevant: true, irrelevant_reason: reason, irrelevant_by: name,
+                   irrelevant_at: new Date().toISOString() };
+  setVacLocal(leadId, vacId, fields);
+  pendingVacIrr = null;
+  render();
+  if (DEMO) return;
+  const { error } = await db.from("vacancies").update(fields).eq("id", vacId);
+  if (error) {
+    alert("Opslaan mislukt: " + error.message);
+    setVacLocal(leadId, vacId, { irrelevant: false, irrelevant_reason: null, irrelevant_by: null, irrelevant_at: null });
+    render();
+    return;
+  }
+  if (!l || !v || !exclOk) return;
+  // Lerend: trefwoord voorstellen zodat zulke functies nergens meer binnenkomen
+  const sugg = suggestKeyword(v.title);
+  const kw = prompt(
+    `"${v.title}" bij ${l.company} is als niet relevant gemarkeerd.\n\n` +
+    `Moeten zulke functies voortaan bij GEEN ENKEL bedrijf meer in ${l.business_unit} verschijnen?\n` +
+    `Typ dan het trefwoord uit de functietitel${sugg ? ` (suggestie: ${sugg})` : ""}.\n` +
+    `Leeg laten = enkel deze vacature.`, "");
+  if (!kw || !kw.trim()) return;
+  const keyword = kw.trim().toLowerCase();
+  if (keyword.replace("$", "").length < 3) { alert("Trefwoord te kort (minstens 3 tekens)."); return; }
+  const row = { keyword, business_unit: l.business_unit, reason, created_by: name,
+                source_company: l.company, source_title: v.title,
+                status: isManager ? "active" : "pending" };
+  if (isManager) { row.decided_by = name; row.decided_at = new Date().toISOString(); }
+  const { error: e2 } = await db.from("title_exclusions").insert(row);
+  if (e2) { alert("Regel opslaan mislukt (bestaat mogelijk al): " + e2.message); return; }
+  alert(isManager
+    ? `Regel actief: functies met "${keyword}" verschijnen niet meer in ${l.business_unit}.`
+    : `Voorstel doorgestuurd: "${keyword}" uitsluiten in ${l.business_unit}. Een beheerder bevestigt het in Statistieken.`);
+  await loadExclusions();
+  render();
+}
+
+async function undoVacIrrelevant(vacId, leadId) {
+  const fields = { irrelevant: false, irrelevant_reason: null, irrelevant_by: null, irrelevant_at: null };
+  setVacLocal(leadId, vacId, fields);
+  render();
+  if (DEMO) return;
+  const { error } = await db.from("vacancies").update(fields).eq("id", vacId);
+  if (error) { alert("Terugzetten mislukt: " + error.message); loadLeads(); }
+}
+
+async function decideExclusion(id, ok) {
+  const name = currentUser?.user_metadata?.full_name || currentUser?.email || "";
+  const { error } = await db.from("title_exclusions").update({
+    status: ok ? "active" : "rejected", decided_by: name, decided_at: new Date().toISOString(),
+  }).eq("id", id);
+  if (error) alert("Mislukt (zelfde trefwoord al actief?): " + error.message);
+  await loadExclusions(); render();
+}
+
+async function deleteExclusion(id) {
+  if (!confirm("Deze uitsluiting verwijderen? Zulke functies komen dan weer binnen.")) return;
+  const { error } = await db.from("title_exclusions").delete().eq("id", id);
+  if (error) alert("Verwijderen mislukt: " + error.message);
+  await loadExclusions(); render();
+}
+
 function lastContactOf(l) {
   if (l.contacted && l.contacted_at) return { by: l.contacted_by, at: l.contacted_at, outcome: l.outcome };
   if (l.prev_contacted_at) return { by: l.prev_contacted_by, at: l.prev_contacted_at, outcome: l.prev_outcome };
@@ -1232,7 +1395,8 @@ function vacancyRowsFor(bu, includeOffline) {
   for (const l of buLeads(bu)) {
     const list  = vacMeta[l.id] || [];
     const split = contactSplit(l, list);
-    const show  = includeOffline ? list : list.filter(v => !isGone(v));
+    const relevant = list.filter(v => !vacJudged(v, l));
+    const show  = includeOffline ? relevant : relevant.filter(v => !isGone(v));
     for (const v of show) rows.push({ l, v, done: split ? split.isDiscussed(v) : false });
     // Geen open vacature meer, maar wel opgevolgd/toegewezen: niet laten verdwijnen
     if (!show.length && (l.contacted || l.assigned_to_email || l.prev_contacted_at))
@@ -1266,7 +1430,7 @@ function countOpenPerCompany() {
   const c = {};
   for (const l of leads) {
     if (l.irrelevant) continue;
-    const n = (vacMeta[l.id] || []).filter(v => !isGone(v)).length;
+    const n = (vacMeta[l.id] || []).filter(v => !isHiddenVac(v, l)).length;
     if (n) c[normCompany(l.company)] = (c[normCompany(l.company)] || 0) + n;
   }
   _openPerCompany = c;
@@ -1275,7 +1439,7 @@ function countOpenPerCompany() {
 function vacRowHtml(r) {
   const { l, v, done } = r;
   const co     = normCompany(l.company);
-  const others = (_openPerCompany[co] || 0) - (v && !isGone(v) ? 1 : 0);
+  const others = (_openPerCompany[co] || 0) - (v && !isHiddenVac(v, l) ? 1 : 0);
   const last   = lastContactOf(l);
   const status = done && last
     ? `<span class="vst ok">&#10003; Gecontacteerd${last.by ? ` door ${esc(last.by)}` : ""} op ${fmtDay(last.at)}${
@@ -1303,6 +1467,7 @@ function vacRowHtml(r) {
       ${l.loose_match ? `<span class="badge loose">&#8776; Ruime match</span>` : ""}
       ${l.via_headhunter ? `<span class="badge" style="background:#fdf3e0;border-color:#e0c58f">&#128269; Via ${esc(l.via_headhunter)}</span>` : ""}
       ${others > 0 ? `<a href="#" class="badge co-link" data-company="${esc(co)}">+${others} andere open vacature${others > 1 ? "s" : ""} bij dit bedrijf</a>` : ""}
+      <span style="flex:1"></span>${v ? vacIrrControls(v, l) : ""}
     </div>
   </div>`;
 }
@@ -1324,7 +1489,7 @@ function companyHtml(co) {
     (a.irrelevant - b.irrelevant) || (isArchived(a) - isArchived(b)) ||
     a.business_unit.localeCompare(b.business_unit));
   if (!ls.length) return `<p>Geen leads meer voor dit bedrijf.</p>`;
-  const open = ls.reduce((n, l) => n + (vacMeta[l.id] || []).filter(v => !isGone(v)).length, 0);
+  const open = ls.reduce((n, l) => n + (vacMeta[l.id] || []).filter(v => !isHiddenVac(v, l)).length, 0);
   const bus  = new Set(ls.map(l => l.business_unit)).size;
   return `<h2 class="cp-title">${esc(ls[0].company)}</h2>
     <p class="cp-sub">${open} open vacature${open === 1 ? "" : "s"} in ${bus} business unit${bus === 1 ? "" : "s"}.
@@ -1386,6 +1551,13 @@ function render() {
 
 // Klik op een bedrijfsnaam (lijst of venster) → bedrijfsvenster
 document.addEventListener("click", (e) => {
+  const irr = e.target.closest("[data-vac-irr]");
+  if (irr) { e.preventDefault(); pendingVacIrr = irr.dataset.vacIrr; render(); return; }
+  const rsn = e.target.closest("[data-vac-reason]");
+  if (rsn) { e.preventDefault(); markVacIrrelevant(rsn.dataset.vac, rsn.dataset.lead, rsn.dataset.vacReason); return; }
+  if (e.target.closest("[data-vac-cancel]")) { e.preventDefault(); pendingVacIrr = null; render(); return; }
+  const und = e.target.closest("[data-vac-undo]");
+  if (und) { e.preventDefault(); undoVacIrrelevant(und.dataset.vacUndo, und.dataset.lead); return; }
   const a = e.target.closest("[data-company]");
   if (a) { e.preventDefault(); openCompany(a.dataset.company); return; }
   if (e.target.id === "company-panel" || e.target.closest(".cp-close")) closeCompany();
@@ -1429,7 +1601,7 @@ function cardHtml(l) {
         ${l.phone   ? `<span>&#9742; <a href="tel:${esc(l.phone.replace(/\s/g, ""))}">${esc(l.phone)}</a></span>` : `<span class="none">geen telefoon gevonden</span>`}
         ${l.website ? `<span>&#127760; <a href="${esc(l.website)}" target="_blank" rel="noopener">${esc(l.website.replace(/^https?:\/\//, ""))}</a></span>` : ""}
       </div>
-      <button class="vac-toggle" data-act="vacs">${isOpen ? "&#9662;" : "&#9656;"} Vacatures bekijken (${(vacsOf(l) || []).filter(v => !isGone(v)).length || l.vacancy_count} open${split && split.openCount ? ` &middot; ${split.openCount} nog niet besproken` : ""})</button>
+      <button class="vac-toggle" data-act="vacs">${isOpen ? "&#9662;" : "&#9656;"} Vacatures bekijken (${(vacsOf(l) || []).filter(v => !isHiddenVac(v, l)).length} open${split && split.openCount ? ` &middot; ${split.openCount} nog niet besproken` : ""})</button>
       ${isOpen ? vacListHtml(vacs, l) : ""}
     </div>
     <div class="side">
@@ -1487,8 +1659,9 @@ function vacListHtml(vacs, l) {
   const recent = v => v.created_at && (Date.now() - Date.parse(v.created_at)) < 7 * 864e5;
   // Verlopen vacatures (check_online.py) niet tonen, enkel tellen
   const gone   = vacs.filter(isGone).length;
-  vacs = vacs.filter(v => !isGone(v));
-  if (!vacs.length) return `<div class="vacs"><div class="vac"><span class="m">Geen open vacatures meer${gone ? ` (${gone} niet meer online)` : ""}.</span></div></div>`;
+  const judged = vacs.filter(v => !isGone(v) && vacJudged(v, l));
+  vacs = vacs.filter(v => !isHiddenVac(v, l));
+  if (!vacs.length && !judged.length) return `<div class="vacs"><div class="vac"><span class="m">Geen open vacatures meer${gone ? ` (${gone} niet meer online)` : ""}.</span></div></div>`;
   // Onbesproken vacatures bovenaan, daarbinnen de nieuwste eerst
   const sorted = [...vacs].sort((a, b) =>
     ((split ? (split.isDiscussed(a) ? 1 : 0) - (split.isDiscussed(b) ? 1 : 0) : 0))
@@ -1500,10 +1673,15 @@ function vacListHtml(vacs, l) {
              : `<span class="vst open" title="Binnengekomen ná het laatste contact van ${fmtDay(split.lc)}">&#9679; Nog niet besproken</span>`;
     return `
     <div class="vac${split && !done ? " vac-open" : ""}${done ? " vac-done" : ""}">
-      <div class="t">${status}${v.url ? `<a href="${esc(v.url)}" target="_blank" rel="noopener">${esc(v.title)}</a>` : esc(v.title)}</div>
+      <div class="t">${status}${v.url ? `<a href="${esc(v.url)}" target="_blank" rel="noopener">${esc(v.title)}</a>` : esc(v.title)}
+        ${vacIrrControls(v, l)}</div>
       <div class="m">${esc(v.source || "")}${v.location ? " &middot; " + esc(v.location) : ""}${v.posted ? " &middot; " + esc(v.posted) : ""}${v.created_at ? " &middot; binnengekomen " + fmtDay(v.created_at) : ""}</div>
       ${v.description ? `<div class="d">${esc(v.description)}</div>` : ""}
     </div>`;
+  }).join("") + judged.map(v => {
+    const j = vacJudged(v, l);
+    return `<div class="vac vac-done"><div class="t"><span class="vst ok">${judgedLabel(j)}</span>${esc(v.title)}
+      ${j.own && v.id ? `<button class="vbtn" data-vac-undo="${esc(v.id)}" data-lead="${esc(l.id)}">Terugzetten</button>` : ""}</div></div>`;
   }).join("") + (gone ? `<div class="vac"><span class="m">${gone} vacature${gone > 1 ? "s" : ""} niet meer online (verborgen).</span></div>` : "") + `</div>`;
 }
 
@@ -1758,6 +1936,7 @@ function renderStats() {
   if (usersList === null && !DEMO)    { loadUsers().then(render); }
   if (requestsList === null && !DEMO) { loadRequests().then(render); }
   if (buRulesList === null && !DEMO)  { loadBuRules().then(render); }
+  if (exclList === null && !DEMO)     { loadExclusions().then(render); }
   if (hhFirmsList === null && !DEMO)  { loadHhFirms().then(render); }
   $("list").innerHTML = statsHtml();
   document.querySelectorAll("[data-deluser]").forEach(a =>
@@ -1784,6 +1963,12 @@ function renderStats() {
     a.addEventListener("click", () => decideBuRule(a.dataset.ruleNo, false)));
   document.querySelectorAll("[data-rule-del]").forEach(a =>
     a.addEventListener("click", () => deleteBuRule(a.dataset.ruleDel)));
+  document.querySelectorAll("[data-excl-ok]").forEach(a =>
+    a.addEventListener("click", () => decideExclusion(a.dataset.exclOk, true)));
+  document.querySelectorAll("[data-excl-no]").forEach(a =>
+    a.addEventListener("click", () => decideExclusion(a.dataset.exclNo, false)));
+  document.querySelectorAll("[data-excl-del]").forEach(a =>
+    a.addEventListener("click", () => deleteExclusion(a.dataset.exclDel)));
   document.querySelectorAll("[data-unhh]").forEach(a =>
     a.addEventListener("click", () => removeHhFirm(a.dataset.unhh)));
   const hhAddBtn = $("hh-add");
@@ -1999,6 +2184,34 @@ function statsHtml() {
                 <span style="color:#9aa0aa" title="Zo vaak heeft deze regel een vacature herplaatst">${r.hits || 0}&times;</span>
                 <a data-rule-del="${r.id}" title="Regel verwijderen" style="cursor:pointer;color:#a33;font-weight:700">&#10006;</a></span>`).join("")}</div>`
               : `<span class="none" style="font-size:13px;font-style:italic">Nog geen actieve regels.</span>`}`;
+          })()}
+    </div>
+    <div class="stats-section">
+      <h2>Uitgesloten functies.</h2>
+      ${!exclOk
+        ? `<p style="font-size:13px">Nog niet actief — de databasemigratie (v18) draait mee met de volgende update.</p>`
+        : (() => {
+            const pend = (exclList || []).filter(r => r.status === "pending");
+            const act  = (exclList || []).filter(r => r.status === "active");
+            return `<p style="font-size:13px">Markeert iemand een vacature als niet relevant, dan kan die een
+              trefwoord voorstellen. Bevestigde trefwoorden sluiten zulke functies uit in die business unit,
+              bij elk bedrijf: bestaande vacatures worden verborgen, nieuwe komen niet meer binnen.</p>
+            ${pend.length ? `<h3 style="font-size:12px;text-transform:uppercase;letter-spacing:1px;margin:14px 0 6px">Wacht op bevestiging</h3>
+            <table class="stats"><thead><tr><th>Trefwoord</th><th>Unit</th><th>Reden</th><th>Voorgesteld door</th><th>Voorbeeld</th><th></th></tr></thead>
+            <tbody>${pend.map(r => `<tr>
+              <td><strong>${esc(r.keyword)}</strong></td><td>${esc(r.business_unit)}</td>
+              <td style="font-size:12px">${esc(VAC_REASONS[r.reason] || "—")}</td>
+              <td>${esc(r.created_by || "—")}</td>
+              <td style="font-size:12px;color:#666">${esc(r.source_title || "")}${r.source_company ? ` (${esc(r.source_company)})` : ""}</td>
+              <td><a data-excl-ok="${r.id}" style="cursor:pointer;color:#1a5c2a;font-weight:700;margin-right:12px">Bevestig</a>
+                  <a data-excl-no="${r.id}" style="cursor:pointer;color:#a33;font-weight:700">Weiger</a></td></tr>`).join("")}</tbody></table>` : ""}
+            <h3 style="font-size:12px;text-transform:uppercase;letter-spacing:1px;margin:14px 0 6px">Actieve uitsluitingen</h3>
+            ${act.length ? `<div style="display:flex;gap:8px;flex-wrap:wrap">${act.map(r =>
+              `<span class="badge" style="display:inline-flex;align-items:center;gap:8px;padding:6px 10px">
+                ${esc(r.keyword)} &middot; ${esc(r.business_unit)}
+                <span style="color:#9aa0aa" title="Zo vaak weerde deze regel een nieuwe vacature">${r.hits || 0}&times;</span>
+                <a data-excl-del="${r.id}" title="Uitsluiting verwijderen" style="cursor:pointer;color:#a33;font-weight:700">&#10006;</a></span>`).join("")}</div>`
+              : `<span class="none" style="font-size:13px;font-style:italic">Nog geen actieve uitsluitingen.</span>`}`;
           })()}
     </div>
     <div class="stats-section">
